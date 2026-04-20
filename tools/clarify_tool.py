@@ -12,12 +12,104 @@ a thin dispatcher that delegates to a platform-provided callback.
 """
 
 import json
+import logging
+import threading
 from typing import List, Optional, Callable
 
+logger = logging.getLogger(__name__)
 
 # Maximum number of predefined choices the agent can offer.
 # A 5th "Other (type your answer)" option is always appended by the UI.
 MAX_CHOICES = 4
+
+
+# =========================================================================
+# Blocking gateway clarify (mirrors approval.py's blocking gateway pattern)
+# =========================================================================
+# When the agent calls clarify() in the gateway, the agent thread blocks
+# until the user replies.  The gateway message handler routes the next
+# incoming message to the waiting queue instead of treating it as a new
+# turn or interrupt.
+
+
+class _ClarifyEntry:
+    """One pending clarify question inside a gateway session."""
+
+    __slots__ = ("event", "question", "choices", "result")
+
+    def __init__(self, question: str, choices: Optional[List[str]]):
+        self.event = threading.Event()
+        self.question = question
+        self.choices = choices
+        self.result: Optional[str] = None
+
+
+_clarify_lock = threading.Lock()
+_gateway_clarify_queues: dict[str, _ClarifyEntry] = {}
+
+
+def submit_gateway_clarify(
+    session_key: str, question: str, choices: Optional[List[str]], timeout: int = 300
+) -> Optional[str]:
+    """Block the agent thread until the user responds to a clarify question.
+
+    Called from the gateway's clarify_callback (which runs in the agent's
+    executor thread).  Returns the user's response string, or None on timeout.
+    """
+    entry = _ClarifyEntry(question, choices)
+    with _clarify_lock:
+        _gateway_clarify_queues[session_key] = entry
+
+    resolved = entry.event.wait(timeout=timeout)
+
+    with _clarify_lock:
+        if _gateway_clarify_queues.get(session_key) is entry:
+            del _gateway_clarify_queues[session_key]
+
+    if not resolved or entry.result is None:
+        return None
+    return entry.result
+
+
+def resolve_gateway_clarify(session_key: str, response: str) -> bool:
+    """Called by the gateway message handler to unblock a waiting clarify.
+
+    Returns True if a pending clarify was resolved, False otherwise.
+    """
+    with _clarify_lock:
+        entry = _gateway_clarify_queues.get(session_key)
+        if entry is None:
+            return False
+
+    entry.result = response
+    entry.event.set()
+    return True
+
+
+def has_blocking_clarify(session_key: str) -> bool:
+    """Check if a session has a blocking gateway clarify waiting."""
+    with _clarify_lock:
+        return session_key in _gateway_clarify_queues
+
+
+def get_blocking_clarify_data(session_key: str) -> Optional[dict]:
+    """Return the pending clarify question/choices for display, or None."""
+    with _clarify_lock:
+        entry = _gateway_clarify_queues.get(session_key)
+        if entry is None:
+            return None
+        return {"question": entry.question, "choices": entry.choices}
+
+
+def cancel_gateway_clarify(session_key: str) -> None:
+    """Cancel any pending clarify for a session (e.g. on /stop or /new).
+
+    Signals the blocked thread so it doesn't hang forever.
+    """
+    with _clarify_lock:
+        entry = _gateway_clarify_queues.pop(session_key, None)
+    if entry is not None:
+        entry.event.set()
 
 
 def clarify_tool(
@@ -68,11 +160,14 @@ def clarify_tool(
             ensure_ascii=False,
         )
 
-    return json.dumps({
-        "question": question,
-        "choices_offered": choices,
-        "user_response": str(user_response).strip(),
-    }, ensure_ascii=False)
+    return json.dumps(
+        {
+            "question": question,
+            "choices_offered": choices,
+            "user_response": str(user_response).strip(),
+        },
+        ensure_ascii=False,
+    )
 
 
 def check_clarify_requirements() -> bool:
@@ -135,7 +230,8 @@ registry.register(
     handler=lambda args, **kw: clarify_tool(
         question=args.get("question", ""),
         choices=args.get("choices"),
-        callback=kw.get("callback")),
+        callback=kw.get("callback"),
+    ),
     check_fn=check_clarify_requirements,
     emoji="❓",
 )
